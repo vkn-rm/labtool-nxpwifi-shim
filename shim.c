@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <endian.h>
 #include <errno.h>
 #include <linux/nl80211.h>
 #include <net/if.h>
 #include <netlink/genl/ctrl.h>
 #include <netlink/genl/genl.h>
 #include <netlink/netlink.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -13,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
 
 #define WOAL_ANDROID_PRIV_CMD	0x89fe
 #define HOSTCMD_PREFIX		"MRVL_CMDhostcmd"
@@ -20,9 +23,22 @@
 #define HOSTCMD_HDR_OFFSET	(HOSTCMD_PREFIX_LEN + sizeof(uint32_t)) /* 19 */
 #define HOSTCMD_MIN_LEN		4
 
-#define NXPWIFI_TM_ATTR_CMD	1
-#define NXPWIFI_TM_ATTR_DATA	2
-#define NXPWIFI_TM_CMD_HOSTCMD	0
+#define HOST_CMD_MFG_COMMAND	0x0089
+#define MFG_CMD_GET_FW_VER	0x102a
+#define MFG_CMD_RESP_BIT	0x8000
+#define MFG_PROBE_CMD_LEN	36
+#define MFG_PROBE_MIN_RESP_LEN	20
+
+#define MFG_RESET_POLL_COUNT	50	/* 50 * 100 ms = 5 s */
+#define MFG_RESET_POLL_US	100000
+#define MFG_READY_POLL_COUNT	50	/* 50 * 200 ms = 10 s */
+#define MFG_READY_POLL_US	200000
+
+#define NXPWIFI_TM_ATTR_CMD		1
+#define NXPWIFI_TM_ATTR_DATA		2
+#define NXPWIFI_TM_CMD_HOSTCMD		0
+#define NXPWIFI_TM_CMD_MFG_START	1
+#define NXPWIFI_TM_CMD_MFG_STOP		2
 
 #define SHIM_LOG_PREFIX		"labtool-nxpwifi-shim"
 
@@ -43,6 +59,10 @@ struct tm_reply_ctx {
 
 static real_ioctl_t real_ioctl;
 static bool shim_debug;
+
+static pthread_mutex_t mfg_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool mfg_started;
+static char mfg_ifname[IFNAMSIZ + 1];
 
 #define shim_dbg(fmt, ...)						\
 	do {								\
@@ -95,7 +115,7 @@ static int valid_cb(struct nl_msg *msg, void *arg)
 			     tb[NL80211_ATTR_TESTDATA], NULL) < 0)
 		return NL_SKIP;
 
-	if (tm_tb[NXPWIFI_TM_ATTR_DATA]) {
+	if (tm_tb[NXPWIFI_TM_ATTR_DATA] && ctx->resp && ctx->resp_len) {
 		size_t data_len = nla_len(tm_tb[NXPWIFI_TM_ATTR_DATA]);
 		void *data = nla_data(tm_tb[NXPWIFI_TM_ATTR_DATA]);
 
@@ -112,9 +132,9 @@ static int valid_cb(struct nl_msg *msg, void *arg)
 	return NL_SKIP;
 }
 
-static int send_nl80211_testmode(const char *ifname, const void *cmd,
-				 size_t cmd_len, void *resp, size_t resp_cap,
-				 size_t *resp_len)
+static int send_nl80211_testmode(const char *ifname, uint32_t tm_cmd,
+				 const void *cmd, size_t cmd_len, void *resp,
+				 size_t resp_cap, size_t *resp_len)
 {
 	struct nl_sock *sock = NULL;
 	struct nl_msg *msg = NULL;
@@ -125,11 +145,14 @@ static int send_nl80211_testmode(const char *ifname, const void *cmd,
 	int nl80211_id;
 	int ret = -EFAULT;
 
+	if (resp_len)
+		*resp_len = 0;
+
 	ifindex = if_nametoindex(ifname);
 	if (!ifindex) {
-		ret = -errno;
+		ret = errno ? -errno : -ENODEV;
 		shim_err("if_nametoindex(%s) failed: %s\n",
-			 ifname, strerror(errno));
+			 ifname, strerror(-ret));
 		goto out;
 	}
 
@@ -175,11 +198,16 @@ static int send_nl80211_testmode(const char *ifname, const void *cmd,
 		goto out;
 	}
 
-	if (nla_put_u32(msg, NXPWIFI_TM_ATTR_CMD, NXPWIFI_TM_CMD_HOSTCMD) < 0 ||
+	if (nla_put_u32(msg, NXPWIFI_TM_ATTR_CMD, tm_cmd) < 0) {
+		ret = -EMSGSIZE;
+		goto out;
+	}
+	if (cmd && cmd_len > 0 &&
 	    nla_put(msg, NXPWIFI_TM_ATTR_DATA, cmd_len, cmd) < 0) {
 		ret = -EMSGSIZE;
 		goto out;
 	}
+
 	nla_nest_end(msg, nest);
 
 	ctx.resp = resp;
@@ -224,9 +252,115 @@ out:
 	return ret;
 }
 
+static bool probe_mfg_ready(const char *ifname)
+{
+	uint8_t buf[MFG_PROBE_CMD_LEN] = { 0 };
+	uint16_t cmd_code = htole16(HOST_CMD_MFG_COMMAND);
+	uint16_t cmd_size = htole16(sizeof(buf));
+	uint32_t mfg_cmd = htole32(MFG_CMD_GET_FW_VER);
+	uint32_t mfg_err;
+	size_t resp_len = 0;
+
+	memcpy(buf, &cmd_code, sizeof(cmd_code));
+	memcpy(buf + 2, &cmd_size, sizeof(cmd_size));
+	memcpy(buf + 8, &mfg_cmd, sizeof(mfg_cmd));
+
+	if (send_nl80211_testmode(ifname, NXPWIFI_TM_CMD_HOSTCMD,
+				  buf, sizeof(buf), buf, sizeof(buf),
+				  &resp_len) < 0 ||
+	    resp_len < MFG_PROBE_MIN_RESP_LEN)
+		return false;
+
+	memcpy(&mfg_cmd, buf + 8, sizeof(mfg_cmd));
+	memcpy(&mfg_err, buf + 16, sizeof(mfg_err));
+	return le32toh(mfg_cmd) == (MFG_CMD_GET_FW_VER | MFG_CMD_RESP_BIT) &&
+	       le32toh(mfg_err) == 0;
+}
+
+static int ensure_mfg_mode(const char *ifname)
+{
+	unsigned int old_idx;
+	bool reset_done = false;
+	bool ready = false;
+	int ret = 0;
+
+	pthread_mutex_lock(&mfg_lock);
+	if (mfg_started)
+		goto out;
+
+	old_idx = if_nametoindex(ifname);
+	if (!old_idx) {
+		ret = errno ? -errno : -ENODEV;
+		goto out;
+	}
+
+	if (probe_mfg_ready(ifname)) {
+		shim_dbg("if=%s already in mfg mode\n", ifname);
+		snprintf(mfg_ifname, sizeof(mfg_ifname), "%s", ifname);
+		mfg_started = true;
+		goto out;
+	}
+
+	shim_dbg("if=%s entering mfg mode\n", ifname);
+	ret = send_nl80211_testmode(ifname, NXPWIFI_TM_CMD_MFG_START,
+				    NULL, 0, NULL, 0, NULL);
+	if (ret < 0)
+		goto out;
+
+	snprintf(mfg_ifname, sizeof(mfg_ifname), "%s", ifname);
+	mfg_started = true;
+
+	/* Wait for async card_reset to recreate the netdev */
+	for (int i = 0; i < MFG_RESET_POLL_COUNT; i++) {
+		unsigned int idx = if_nametoindex(ifname);
+
+		if (idx && idx != old_idx) {
+			reset_done = true;
+			break;
+		}
+		usleep(MFG_RESET_POLL_US);
+	}
+
+	if (!reset_done) {
+		shim_err("timed out waiting for %s to reappear after reset\n",
+			 ifname);
+		ret = -ETIMEDOUT;
+		goto out;
+	}
+
+	/* Wait for MFG firmware internal init to finish */
+	for (int i = 0; i < MFG_READY_POLL_COUNT; i++) {
+		if (probe_mfg_ready(ifname)) {
+			ready = true;
+			break;
+		}
+		usleep(MFG_READY_POLL_US);
+	}
+
+	if (!ready) {
+		shim_err("timed out waiting for mfg firmware on %s\n", ifname);
+		ret = -ETIMEDOUT;
+	}
+
+out:
+	pthread_mutex_unlock(&mfg_lock);
+	return ret;
+}
+
+static void __attribute__((destructor)) shim_finished(void)
+{
+	if (!mfg_started)
+		return;
+
+	shim_dbg("if=%s leaving mfg mode\n", mfg_ifname);
+	send_nl80211_testmode(mfg_ifname, NXPWIFI_TM_CMD_MFG_STOP,
+			      NULL, 0, NULL, 0, NULL);
+}
+
 int ioctl(int fd, unsigned long request, ...)
 {
 	struct android_wifi_priv_cmd *priv_cmd;
+	char ifname[IFNAMSIZ + 1];
 	size_t resp_len = 0;
 	uint32_t resp_len32;
 	struct ifreq *ifr;
@@ -263,10 +397,13 @@ int ioctl(int fd, unsigned long request, ...)
 	if (memcmp(priv_cmd->buf, HOSTCMD_PREFIX, HOSTCMD_PREFIX_LEN) != 0)
 		goto passthrough;
 
+	snprintf(ifname, sizeof(ifname), "%.*s", IFNAMSIZ, ifr->ifr_name);
 	payload_cap = (size_t)priv_cmd->total_len - HOSTCMD_HDR_OFFSET;
 	memcpy(&cmd_code, priv_cmd->buf + HOSTCMD_HDR_OFFSET, sizeof(cmd_code));
 	memcpy(&cmd_size, priv_cmd->buf + HOSTCMD_HDR_OFFSET + 2,
 	       sizeof(cmd_size));
+	cmd_code = le16toh(cmd_code);
+	cmd_size = le16toh(cmd_size);
 
 	if (cmd_size < HOSTCMD_MIN_LEN || cmd_size > payload_cap) {
 		shim_err("invalid cmd_size=%u (cap=%zu)\n",
@@ -276,9 +413,18 @@ int ioctl(int fd, unsigned long request, ...)
 	}
 
 	shim_dbg("if=%s cmd=0x%04x size=%u total_len=%d\n",
-		 ifr->ifr_name, cmd_code, cmd_size, priv_cmd->total_len);
+		 ifname, cmd_code, cmd_size, priv_cmd->total_len);
 
-	ret = send_nl80211_testmode(ifr->ifr_name,
+	ret = ensure_mfg_mode(ifname);
+	if (ret < 0) {
+		shim_err("switching to mfg mode failed: %s (%d)\n",
+			 strerror(-ret), ret);
+		errno = -ret;
+		return -1;
+	}
+
+	ret = send_nl80211_testmode(ifname,
+				    NXPWIFI_TM_CMD_HOSTCMD,
 				    priv_cmd->buf + HOSTCMD_HDR_OFFSET,
 				    cmd_size,
 				    priv_cmd->buf + HOSTCMD_HDR_OFFSET,
@@ -291,7 +437,7 @@ int ioctl(int fd, unsigned long request, ...)
 	}
 
 	shim_dbg("if=%s cmd=0x%04x resp_len=%zu\n",
-		 ifr->ifr_name, cmd_code, resp_len);
+		 ifname, cmd_code, resp_len);
 
 	resp_len32 = (uint32_t)resp_len;
 	memcpy(priv_cmd->buf + HOSTCMD_PREFIX_LEN, &resp_len32,
